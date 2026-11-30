@@ -115,15 +115,15 @@ async def test_multi_traders_initialize_silently_then_push_with_alias(
     from trader_watcher import cloud
     from trader_watcher.notifier import NotifyMessage
 
-    def make_order(symbol: str) -> OrderRecord:
+    def make_order(symbol: str, ts: int = 1795650989796) -> OrderRecord:
         return OrderRecord.from_api(
             {
                 "symbol": symbol,
                 "side": "BUY",
                 "price": 1.0,
                 "quantity": 1.0,
-                "createdAt": 1795650989796,
-                "updatedAt": 1795650989796,
+                "createdAt": ts,
+                "updatedAt": ts,
                 "orderType": "MARKET",
             }
         )
@@ -187,8 +187,9 @@ async def test_multi_traders_initialize_silently_then_push_with_alias(
     assert state.initialized_traders == ["t1", "t2"]
     assert len(state.seen) == 2
 
-    FakeSource.orders["t1"].insert(0, make_order("NEW1USDT"))
-    FakeSource.orders["t2"].insert(0, make_order("NEW2USDT"))
+    # 新单时间戳必须晚于首轮水位，否则会被「只推新成交」规则挡住
+    FakeSource.orders["t1"].insert(0, make_order("NEW1USDT", 1795650989796 + 1000))
+    FakeSource.orders["t2"].insert(0, make_order("NEW2USDT", 1795650989796 + 1000))
     second = await run_cloud_fetch(settings, state_path)
     assert second["new_orders"] == 2
     assert len(sent) == 1  # 两位交易员合并为一条汇总消息
@@ -197,3 +198,152 @@ async def test_multi_traders_initialize_silently_then_push_with_alias(
     assert "#### 交易员二（t2）" in sent[0].content
     assert "NEW1USDT" in sent[0].content
     assert "NEW2USDT" in sent[0].content
+
+
+@pytest.mark.asyncio
+async def test_watermark_blocks_old_orders_even_if_uid_evicted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """水位是主防线：uid 被挤出 seen 后，旧成交时间仍不会触发推送。"""
+    from trader_watcher import cloud
+    from trader_watcher.notifier import NotifyMessage
+
+    OLD = 1795650989796
+    NEW = OLD + 60000
+
+    def make_order(symbol: str, ts: int) -> OrderRecord:
+        return OrderRecord.from_api(
+            {
+                "symbol": symbol,
+                "side": "BUY",
+                "price": 1.0,
+                "quantity": 1.0,
+                "createdAt": ts,
+                "updatedAt": ts,
+                "orderType": "MARKET",
+            }
+        )
+
+    class FakePage:
+        def __init__(self, items: list[OrderRecord]) -> None:
+            self.items = items
+
+    class FakeSource:
+        orders: ClassVar[list[OrderRecord]] = [make_order("OLDUSDT", OLD)]
+
+        def __init__(self, config: object) -> None:
+            pass
+
+        async def fetch_orders(self, trader_id: str, **kwargs: object) -> FakePage:
+            return FakePage(list(self.orders))
+
+        async def fetch_closed_positions(self, trader_id: str, **kwargs: object) -> FakePage:
+            return FakePage([])
+
+        async def aclose(self) -> None:
+            pass
+
+    sent: list[NotifyMessage] = []
+
+    class FakeNotifier:
+        async def send(self, message: NotifyMessage) -> str:
+            sent.append(message)
+            return "ok"
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(cloud, "KopyonSource", FakeSource)
+    monkeypatch.setattr(cloud, "build_notifier", lambda settings: FakeNotifier())
+
+    state_path = str(tmp_path / "state.json")
+    settings = Settings(trader_ids="t1", notify_channel="pushplus", trader_labels='{"t1":"测试"}')
+
+    # 首轮：初始化水位 = OLD
+    first = await run_cloud_fetch(settings, state_path)
+    assert first["new_traders"] == 1
+    assert not sent
+
+    # 第二轮：模拟 seen 被清空（uid 全部被挤出），订单仍是同一批旧单
+    state = cloud.CloudState.load(state_path)
+    state.seen = []
+    state.save(state_path)
+
+    second = await run_cloud_fetch(settings, state_path)
+    assert second["new_orders"] == 0  # 水位挡住，不会重复推
+    assert not sent
+
+    # 第三轮：出现真正的新成交（时间晚于水位）
+    FakeSource.orders.insert(0, make_order("NEWUSDT", NEW))
+    third = await run_cloud_fetch(settings, state_path)
+    assert third["new_orders"] == 1
+    assert len(sent) == 1
+    assert "NEWUSDT" in sent[0].content
+    assert "OLDUSDT" not in sent[0].content
+
+
+@pytest.mark.asyncio
+async def test_legacy_state_migrates_silently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧状态文件没有水位字段时，首轮静默初始化，不推一堆历史。"""
+    from trader_watcher import cloud
+    from trader_watcher.notifier import NotifyMessage
+
+    class FakePage:
+        def __init__(self, items: list[OrderRecord]) -> None:
+            self.items = items
+
+    class FakeSource:
+        def __init__(self, config: object) -> None:
+            pass
+
+        async def fetch_orders(self, trader_id: str, **kwargs: object) -> FakePage:
+            return FakePage(
+                [
+                    OrderRecord.from_api(
+                        {
+                            "symbol": "HISTUSDT",
+                            "side": "BUY",
+                            "price": 1.0,
+                            "quantity": 1.0,
+                            "createdAt": 1795650989796,
+                            "updatedAt": 1795650989796,
+                            "orderType": "MARKET",
+                        }
+                    )
+                ]
+            )
+
+        async def fetch_closed_positions(self, trader_id: str, **kwargs: object) -> FakePage:
+            return FakePage([])
+
+        async def aclose(self) -> None:
+            pass
+
+    sent: list[NotifyMessage] = []
+
+    class FakeNotifier:
+        async def send(self, message: NotifyMessage) -> str:
+            sent.append(message)
+            return "ok"
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(cloud, "KopyonSource", FakeSource)
+    monkeypatch.setattr(cloud, "build_notifier", lambda settings: FakeNotifier())
+
+    state_path = tmp_path / "state.json"
+    # 模拟旧文件：只有 initialized_traders，没有 last_seen_ts
+    state_path.write_text(
+        '{"seen": [], "initialized": true, "initialized_traders": ["t1"], "updated_at": ""}',
+        encoding="utf-8",
+    )
+    settings = Settings(trader_ids="t1", notify_channel="pushplus")
+    result = await run_cloud_fetch(settings, str(state_path))
+
+    assert result["new_orders"] == 0
+    assert not sent
+    state = cloud.CloudState.load(str(state_path))
+    assert state.last_seen_ts["t1"] > 0

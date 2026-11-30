@@ -21,8 +21,10 @@ from .sources.kopyon import KopyonSource
 
 # 默认状态文件放在项目根，随仓库提交（不在 .gitignore 中）
 DEFAULT_STATE_PATH = "cloud_state.json"
-# 状态里最多保留多少条已推送 uid，防止文件无限增长
-MAX_SEEN = 300
+# 状态里最多保留多少条已推送 uid，防止文件无限增长。
+# 从 300 提到 3000：每位交易员每轮产生约 40 个 uid（20 订单 + 20 平仓），
+# 300 只够记住 4 轮，更早的 uid 被挤出后旧订单会被误判为「新单」重复推送。
+MAX_SEEN = 3000
 
 
 @dataclass(slots=True)
@@ -33,6 +35,9 @@ class CloudState:
     initialized: bool = False
     # 按交易员记录是否已首次初始化：新加入的交易员首次只记录历史，不推送
     initialized_traders: list[str] = field(default_factory=list)
+    # 每个交易员已处理到的成交时间水位（毫秒）。uid 可能因容量上限被挤出，
+    # 水位是「不推旧单」的主防线：只推送 updated_at 晚于水位线的记录。
+    last_seen_ts: dict[str, int] = field(default_factory=dict)
     updated_at: str = ""
 
     @classmethod
@@ -47,6 +52,11 @@ class CloudState:
             seen=list(data.get("seen") or []),
             initialized=bool(data.get("initialized", False)),
             initialized_traders=list(data.get("initialized_traders") or []),
+            last_seen_ts={
+                str(k): int(v)
+                for k, v in (data.get("last_seen_ts") or {}).items()
+                if isinstance(v, (int, float))
+            },
             updated_at=str(data.get("updated_at", "")),
         )
 
@@ -60,6 +70,7 @@ class CloudState:
                     "seen": self.seen,
                     "initialized": self.initialized,
                     "initialized_traders": list(dict.fromkeys(self.initialized_traders)),
+                    "last_seen_ts": dict(sorted(self.last_seen_ts.items())),
                     "updated_at": self.updated_at,
                 },
                 f,
@@ -102,10 +113,18 @@ def merge_state_files(local_path: str, remote_path: str, output_path: str) -> in
             + list(local.get("initialized_traders") or [])
         )
     )
+    # 水位取并集中的最大值：任一 run 见过更晚的成交，就以它为准，
+    # 避免旧 run 的水位把已推送过的记录又放行一次。
+    last_seen_ts: dict[str, int] = {}
+    for source in (remote, local):
+        for key, value in (source.get("last_seen_ts") or {}).items():
+            if isinstance(value, (int, float)):
+                last_seen_ts[str(key)] = max(last_seen_ts.get(str(key), 0), int(value))
     merged = {
         "seen": seen,
         "initialized": bool(remote.get("initialized") or local.get("initialized")),
         "initialized_traders": initialized_traders,
+        "last_seen_ts": dict(sorted(last_seen_ts.items())),
         "updated_at": max(
             str(remote.get("updated_at") or ""),
             str(local.get("updated_at") or ""),
@@ -168,21 +187,47 @@ async def run_cloud_fetch(settings: Settings, state_path: str = DEFAULT_STATE_PA
             uids = [_order_uid(o) for o in orders] + [_closed_uid(c) for c in closed]
             seen = set(state.seen)
 
-            if tid not in initialized_ids:
-                # 新加入的交易员：首次只记录历史，避免刚添加就推送几十条旧记录
+            # 本轮最大成交时间，作为下一轮的水位线
+            latest_ms = max(
+                [int(o.updated_at.timestamp() * 1000) for o in orders]
+                + [int(c.closed_at.timestamp() * 1000) for c in closed],
+                default=0,
+            )
+            watermark = state.last_seen_ts.get(tid)
+
+            if tid not in initialized_ids or watermark is None:
+                # 新加入的交易员 / 从旧状态文件迁移：首次只记录历史，不推送。
+                # 旧状态文件没有水位字段，若不给初值会把几十条旧单当新单推出去。
                 initialized_ids.add(tid)
                 state.initialized = True
-                summary["new_traders"] += 1
+                if watermark is None:
+                    summary["new_traders"] += 1
+                state.last_seen_ts[tid] = latest_ms
                 for uid in uids:
                     if uid not in seen:
                         state.seen.append(uid)
                         seen.add(uid)
                 continue
 
-            new_orders = [o for o in orders if _order_uid(o) not in seen]
-            new_closed = [c for c in closed if _closed_uid(c) not in seen]
+            # 双防线：uid 未见 且 成交时间晚于水位。
+            # 水位是主防线——即使 uid 因 3000 条上限被挤出，旧单也推不出来。
+            new_orders = [
+                o
+                for o in orders
+                if _order_uid(o) not in seen
+                and int(o.updated_at.timestamp() * 1000) > watermark
+            ]
+            new_closed = [
+                c
+                for c in closed
+                if _closed_uid(c) not in seen
+                and int(c.closed_at.timestamp() * 1000) > watermark
+            ]
             summary["new_orders"] += len(new_orders)
             summary["new_closed"] += len(new_closed)
+
+            if latest_ms > watermark:
+                state.last_seen_ts[tid] = latest_ms
 
             if not (new_orders or new_closed):
                 continue
