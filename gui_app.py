@@ -52,6 +52,7 @@ def load_env() -> Path | None:
 ENV_PATH = load_env()
 
 from cron_dispatch import dispatch_workflow, load_env_file
+from trader_sync import SyncError, load_local_token, push_traders
 from trader_watcher.config import Settings, SourceConfig
 from trader_watcher.live import fetch_latest
 from trader_watcher.models import to_local
@@ -152,6 +153,27 @@ def save_traders(data: dict[str, Any]) -> None:
     TRADERS_FILE.write_text(
         json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
+
+def sync_traders_to_cloud(emit: Any) -> None:
+    """后台把本地交易员列表推送到 GitHub（唯一数据源）。
+
+    在独立线程执行，失败只在界面提示，绝不影响本地增删改的结果。
+    token 从 .cron.env 读取；未配置 token 时给出明确指引。
+    """
+
+    def worker() -> None:
+        token = load_local_token(CRON_ENV_FILE)
+        if not token:
+            emit("[云同步] 未找到 GitHub token，请在 .cron.env 写 TW_GITHUB_TOKEN（本地修改已保存）")
+            return
+        try:
+            push_traders(load_traders(), token)
+            emit("[云同步] 已同步交易员列表到 GitHub，下一轮云端抓取生效")
+        except SyncError as exc:
+            emit(f"[云同步] 同步失败：{exc}（本地修改已保存，可稍后重试）")
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def _scheduled_traders(scope: str) -> list[dict[str, Any]]:
@@ -606,7 +628,8 @@ class Api:
         if not data["current"]:
             data["current"] = tid
         save_traders(data)
-        return "已添加"
+        sync_traders_to_cloud(self._emit)
+        return "已添加（正在同步到云端）"
 
     def remove_trader(self, tid: str) -> str:
         """删除交易员；若删的是当前项则自动切到第一个。"""
@@ -615,7 +638,8 @@ class Api:
         if data["current"] == tid:
             data["current"] = data["traders"][0]["id"] if data["traders"] else ""
         save_traders(data)
-        return "已删除"
+        sync_traders_to_cloud(self._emit)
+        return "已删除（正在同步到云端）"
 
     def rename_trader(self, tid: str, name: str) -> str:
         """修改交易员别名。"""
@@ -624,8 +648,29 @@ class Api:
             if t["id"] == tid:
                 t["name"] = name.strip() or t["name"]
                 save_traders(data)
-                return "已改名"
+                sync_traders_to_cloud(self._emit)
+                return "已改名（正在同步到云端）"
         return "错误：交易员不存在"
+
+    def sync_now(self) -> str:
+        """手动触发一次云同步（供界面按钮调用）。"""
+        sync_traders_to_cloud(self._emit)
+        return "已提交云同步请求，结果见下方日志"
+
+    def pull_from_cloud(self) -> str:
+        """从 GitHub 拉取交易员列表覆盖本地（多设备时使用）。"""
+        token = load_local_token(CRON_ENV_FILE)
+        if not token:
+            return "错误：未找到 GitHub token，请在 .cron.env 写 TW_GITHUB_TOKEN"
+        from trader_sync import pull_traders
+
+        try:
+            data = pull_traders(token)
+        except SyncError as exc:
+            return f"错误：拉取失败：{exc}"
+        save_traders(data)
+        self._emit(f"[云同步] 已从 GitHub 拉取 {len(data['traders'])} 位交易员到本地")
+        return "已拉取并覆盖本地列表"
 
     def config_info(self) -> str:
         """返回界面顶部显示的配置摘要。"""
@@ -832,12 +877,17 @@ HTML = r"""<!DOCTYPE html>
     <div id="searchResults"></div>
   </section>
   <section id="traderPanel" style="display:none">
-    <h2>交易员列表（可添加、改名、删除；当前选择会自动保存）</h2>
+    <h2>交易员列表（可添加、改名、删除；自动同步到云端）</h2>
     <div id="traderRows"></div>
     <div class="trader-row" style="margin-top:12px; border-top:1px solid #e2e8f0; padding-top:12px">
       <input class="name" id="newTraderName" placeholder="别名，如：张三（可留空）">
       <input class="id" id="newTraderId" placeholder="交易员 ID（portfolioId 数字）">
       <button onclick="addTrader()">添加</button>
+    </div>
+    <div class="trader-row" style="margin-top:8px">
+      <button class="secondary" onclick="syncNow()">立即同步到云端</button>
+      <button class="secondary" onclick="pullFromCloud()">从云端拉取到本地</button>
+      <span class="setup-note">增删或改名后会自动同步；云端每 15 分钟按此列表抓取。</span>
     </div>
   </section>
   <section id="schedulePanel">
@@ -1035,7 +1085,7 @@ HTML = r"""<!DOCTYPE html>
     const name = document.getElementById('newTraderName').value;
     const r = await window.pywebview.api.add_trader(id, name);
     appendLine('[' + new Date().toLocaleTimeString('zh-CN') + '] ' + r);
-    if (r === '已添加') {
+    if (!r.startsWith('错误')) {
       document.getElementById('newTraderId').value = '';
       document.getElementById('newTraderName').value = '';
       await loadTraders();
@@ -1044,13 +1094,23 @@ HTML = r"""<!DOCTYPE html>
   async function renameTrader(id, name) {
     const r = await window.pywebview.api.rename_trader(id, name);
     appendLine('[' + new Date().toLocaleTimeString('zh-CN') + '] ' + r);
-    if (r === '已改名') await loadTraders();
+    if (!r.startsWith('错误')) await loadTraders();
   }
   async function removeTrader(id) {
     if (!confirm('确定删除这个交易员？')) return;
     const r = await window.pywebview.api.remove_trader(id);
     appendLine('[' + new Date().toLocaleTimeString('zh-CN') + '] ' + r);
-    if (r === '已删除') await loadTraders();
+    if (!r.startsWith('错误')) await loadTraders();
+  }
+  async function syncNow() {
+    const r = await window.pywebview.api.sync_now();
+    appendLine('[' + new Date().toLocaleTimeString('zh-CN') + '] ' + r);
+  }
+  async function pullFromCloud() {
+    if (!confirm('从云端拉取会覆盖本地交易员列表，确定继续？')) return;
+    const r = await window.pywebview.api.pull_from_cloud();
+    appendLine('[' + new Date().toLocaleTimeString('zh-CN') + '] ' + r);
+    if (!r.startsWith('错误')) await loadTraders();
   }
 
   async function doFetch() {
