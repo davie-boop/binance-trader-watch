@@ -11,30 +11,64 @@
  *
  * 配置方式：
  *   - token 通过 `wrangler secret put TW_GITHUB_TOKEN` 设置，绝不写进代码
- *   - 交易员列表默认取下方常量；如需增删，用 `wrangler secret put TRADER_IDS`
- *     和 `wrangler secret put TRADER_LABELS` 覆盖，无需改代码
+ *   - 交易员列表每轮从 GitHub 仓库的 cloud_traders.json 实时读取，
+ *     本地 exe 增删改后自动写回该文件，下一轮即生效，无需改代码或重部署
  */
+
+// GitHub 仓库与文件路径：唯一数据源，本地 exe 与 Worker 都读写它
+const TRADERS_URL =
+  "https://raw.githubusercontent.com/davie-boop/binance-trader-watch/main/cloud_traders.json";
 
 // GitHub Actions 触发接口（成功时返回 204）
 const DISPATCH_URL =
   "https://api.github.com/repos/davie-boop/binance-trader-watch/actions/workflows/fetch.yml/dispatches";
 
-// 默认交易员 ID（逗号分隔）。三个「金木爱交易」是不同 ID，别名加后缀便于区分。
-const DEFAULT_TRADER_IDS = [
+// 兜底列表：仅在云端文件读取失败时使用，避免一次网络抖动导致整轮漏抓
+const FALLBACK_TRADER_IDS = [
   "5075281354358777856",
   "5261429206216458753",
-  "5285947977434857729",
-  "5305355976370339073",
-  "5312928647505109504",
 ].join(",");
 
-const DEFAULT_TRADER_LABELS = {
+const FALLBACK_TRADER_LABELS = {
   "5075281354358777856": "熬鹰资本",
   "5261429206216458753": "爽翻翻",
-  "5285947977434857729": "金木爱交易A",
-  "5305355976370339073": "金木爱交易B",
-  "5312928647505109504": "金木爱交易C",
 };
+
+/**
+ * 从 GitHub 实时读取交易员列表。
+ *
+ * 加 `?t=Date.now()` 绕过 CDN 缓存——本地刚改完必须立刻生效，
+ * 否则 raw.githubusercontent.com 的缓存会让新列表延迟数分钟才可见。
+ *
+ * @returns {Promise<{ids: string, labels: object, source: string}>} 列表与来源标记
+ */
+async function fetchTraders() {
+  try {
+    const resp = await fetch(`${TRADERS_URL}?t=${Date.now()}`, {
+      headers: { "User-Agent": "binance-trader-watch-cf-worker/1.0" },
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    const traders = Array.isArray(data.traders) ? data.traders : [];
+    if (!traders.length) throw new Error("云端列表为空");
+
+    const ids = traders.map((t) => String(t.id || "").trim()).filter(Boolean);
+    if (!ids.length) throw new Error("云端列表无有效 ID");
+    const labels = {};
+    for (const t of traders) {
+      const id = String(t.id || "").trim();
+      if (id) labels[id] = String(t.name || id);
+    }
+    return { ids: ids.join(","), labels, source: "github" };
+  } catch (err) {
+    console.error("读取云端交易员列表失败，使用兜底列表：", err);
+    return {
+      ids: FALLBACK_TRADER_IDS,
+      labels: FALLBACK_TRADER_LABELS,
+      source: "fallback",
+    };
+  }
+}
 
 /**
  * 触发一次云端抓取。
@@ -48,15 +82,24 @@ async function dispatch(env) {
     return { ok: false, status: 0, error: "未设置 TW_GITHUB_TOKEN，请执行 wrangler secret put TW_GITHUB_TOKEN" };
   }
 
-  const traderIds = (env.TRADER_IDS || DEFAULT_TRADER_IDS).trim();
-  let traderLabels = DEFAULT_TRADER_LABELS;
+  // secret 显式设置时优先（应急覆盖）；否则每轮实时读 GitHub 唯一数据源
+  let traderIds = (env.TRADER_IDS || "").trim();
+  let traderLabels = null;
+  let source = "secret";
   if (env.TRADER_LABELS) {
     try {
       traderLabels = JSON.parse(env.TRADER_LABELS);
     } catch (err) {
-      console.error("TRADER_LABELS 不是合法 JSON，使用默认别名：", err);
+      console.error("TRADER_LABELS 不是合法 JSON，忽略：", err);
     }
   }
+  if (!traderIds || !traderLabels) {
+    const remote = await fetchTraders();
+    traderIds = traderIds || remote.ids;
+    traderLabels = traderLabels || remote.labels;
+    source = remote.source;
+  }
+  console.log("本轮交易员来源：", source, "数量：", traderIds.split(",").length);
 
   const body = {
     ref: "main",
@@ -83,6 +126,7 @@ async function dispatch(env) {
     ok: response.status === 204,
     status: response.status,
     trader_count: traderIds.split(",").filter(Boolean).length,
+    source,
     response: text.slice(0, 500),
     time: new Date().toISOString(),
   };
