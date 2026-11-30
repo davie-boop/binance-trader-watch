@@ -160,7 +160,9 @@ async def run_cloud_fetch(settings: Settings, state_path: str = DEFAULT_STATE_PA
     try:
         for tid in settings.trader_id_list:
             orders, closed = await asyncio.gather(
-                collect_recent_orders(source, tid, 20),
+                collect_recent_orders(
+                    source, tid, 20, thorough=settings.order_thorough_fetch
+                ),
                 collect_recent_closed(source, tid, 20),
             )
             uids = [_order_uid(o) for o in orders] + [_closed_uid(c) for c in closed]

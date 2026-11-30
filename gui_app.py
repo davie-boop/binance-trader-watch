@@ -245,7 +245,9 @@ async def _task_fetch(emit: Emit, tid: str, label: str, limit: int = 3) -> None:
     await store.open()
     try:
         emit(f"=== {label}（{tid}）===")
-        all_o, new_o, all_c, new_c = await fetch_latest(source, store, tid, limit, "all")
+        all_o, new_o, all_c, new_c = await fetch_latest(
+            source, store, tid, limit, "all", thorough=settings.order_thorough_fetch
+        )
         emit(f"最近 {len(all_o)} 条订单（新增 {len(new_o)}）：")
         for line in (new_o or all_o[:limit]) or ["  （无记录）"]:
             emit(f"  {line}")

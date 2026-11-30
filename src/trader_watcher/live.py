@@ -57,29 +57,37 @@ async def collect_recent_orders(
     source: KopyonSource,
     trader_id: str,
     limit: int = 20,
+    *,
+    thorough: bool = False,
 ) -> list[OrderRecord]:
     """按最后成交时间返回最近的订单。
 
-    数据源默认按“下单时间”倒序返回第一页，但限价单可能挂单几天后才成交。
-    因此额外拉一次最近一周有成交的订单，合并去重后按 ``updated_at`` 倒序，
-    才能与币安页面看到的“最新成交”一致。
+    默认只拉一次带 ``start_time`` 的请求：接口的 startTime 按“最后成交时间”
+    过滤，本身就覆盖“限价单挂单几天后今天成交”的场景，因此额外再拉一次
+    按“下单时间”排序的第一页是冗余的（省 1/3 的 Kopyon 调用额度）。
 
     Args:
         source: 数据源。
         trader_id: 交易员 id。
         limit: 最多返回多少条。
+        thorough: 为 True 时恢复双拉合并（极高频交易员超过 20 单/周时更保险），
+            代价是每位交易员多一次 API 调用。
 
     Returns:
         按最后成交时间倒序排列的订单列表。
     """
     now_ms = int(time.time() * 1000)
-    placed, recently_filled = await asyncio.gather(
-        source.fetch_orders(trader_id),
-        source.fetch_orders(trader_id, start_time=now_ms - ORDER_LOOKBACK_MS),
-    )
-    merged = {o.uid: o for o in [*placed.items, *recently_filled.items]}
+    if not thorough:
+        page = await source.fetch_orders(trader_id, start_time=now_ms - ORDER_LOOKBACK_MS)
+        items = page.items
+    else:
+        placed, recently_filled = await asyncio.gather(
+            source.fetch_orders(trader_id),
+            source.fetch_orders(trader_id, start_time=now_ms - ORDER_LOOKBACK_MS),
+        )
+        items = list({o.uid: o for o in [*placed.items, *recently_filled.items]}.values())
     return sorted(
-        merged.values(),
+        items,
         key=lambda o: (o.updated_at, o.created_at),
         reverse=True,
     )[:limit]
@@ -101,6 +109,7 @@ async def fetch_latest(
     trader_id: str,
     limit: int,
     kind: str = "all",
+    thorough: bool = False,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
     """拉取并落库最新记录，同时返回全部最新行与其中新增的行。
 
@@ -114,6 +123,7 @@ async def fetch_latest(
         trader_id: 交易员 id。
         limit: 只取最新的 N 条。
         kind: orders / positions / all，决定拉取哪类记录。
+        thorough: 订单是否用双拉合并（默认单次省额度）。
 
     Returns:
         (全部订单行, 新增订单行, 全部平仓行, 新增平仓行)。
@@ -126,11 +136,11 @@ async def fetch_latest(
 
     if kind == "all":
         orders, closed = await asyncio.gather(
-            collect_recent_orders(source, trader_id, limit),
+            collect_recent_orders(source, trader_id, limit, thorough=thorough),
             collect_recent_closed(source, trader_id, limit),
         )
     elif kind == "orders":
-        orders = await collect_recent_orders(source, trader_id, limit)
+        orders = await collect_recent_orders(source, trader_id, limit, thorough=thorough)
     elif kind == "positions":
         closed = await collect_recent_closed(source, trader_id, limit)
 

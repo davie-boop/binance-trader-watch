@@ -36,6 +36,10 @@ class Settings(BaseSettings):
         default="", description="交易员别名映射 JSON，如 {\"507...\":\"熬鹰资本\"}"
     )
     poll_interval: int = Field(default=60, ge=5, description="轮询间隔（秒）")
+    order_thorough_fetch: bool = Field(
+        default=False,
+        description="true 时订单抓取用双拉合并（更稳但多耗 1/3 Kopyon 额度）",
+    )
     db_path: Path = Field(default=Path("data/trader_positions.db"), description="SQLite 数据库路径")
 
     # 微信通知（可选）。channel: pushplus / serverchan / wecom / none
