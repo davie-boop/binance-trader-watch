@@ -1,4 +1,4 @@
-"""交易员云端同步测试：数据规整与 GitHub Contents API 交互。"""
+"""交易员云端同步测试：数据规整与 workflow_dispatch 触发。"""
 
 from __future__ import annotations
 
@@ -34,40 +34,42 @@ def test_normalize_traders_rejects_empty() -> None:
         normalize_traders({"traders": [], "current": ""})
 
 
-def test_push_traders_creates_file_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """文件不存在时直接 PUT 创建，不带 sha。"""
-    calls: list[str] = []
+def test_push_traders_dispatches_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """触发 sync-traders workflow，body 携带 ID 列表与别名映射。"""
+    captured: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request.method)
-        if request.method == "GET":
-            return httpx.Response(404, json={"message": "Not Found"})
-        body = json.loads(request.content)
-        assert "sha" not in body
-        assert base64.b64decode(body["content"]).decode("utf-8").find("111") > 0
-        return httpx.Response(201, json={"content": {"html_url": "https://github.com/x"}})
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(204)
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
-    url = push_traders({"traders": [{"id": "111", "name": "甲"}], "current": "111"}, "tok")
-    assert url == "https://github.com/x"
-    assert calls == ["GET", "PUT"]
+    msg = push_traders(
+        {"traders": [{"id": "111", "name": "甲"}, {"id": "222", "name": "乙"}], "current": "111"},
+        "tok",
+    )
+    assert "已提交" in msg
+    assert "sync-traders.yml/dispatches" in str(captured["url"])
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["ref"] == "main"
+    inputs = body["inputs"]
+    assert isinstance(inputs, dict)
+    assert inputs["trader_ids"] == "111,222"
+    assert json.loads(str(inputs["trader_labels"])) == {"111": "甲", "222": "乙"}
 
 
-def test_push_traders_updates_with_sha(monkeypatch: pytest.MonkeyPatch) -> None:
-    """文件存在时 PUT 必须带 sha，否则 GitHub 会拒绝。"""
-    seen_sha: list[str | None] = []
+def test_push_traders_reports_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """权限不足时抛出可读错误。"""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json={"sha": "abc123", "content": ""})
-        seen_sha.append(json.loads(request.content).get("sha"))
-        return httpx.Response(200, json={"content": {"html_url": "https://github.com/y"}})
+        return httpx.Response(403, json={"message": "Resource not accessible"})
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
-    push_traders({"traders": [{"id": "111", "name": "甲"}], "current": "111"}, "tok")
-    assert seen_sha == ["abc123"]
+    with pytest.raises(SyncError, match="403"):
+        push_traders({"traders": [{"id": "111", "name": "甲"}], "current": "111"}, "tok")
 
 
 def test_pull_traders_decodes_content(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -81,17 +83,3 @@ def test_pull_traders_decodes_content(monkeypatch: pytest.MonkeyPatch) -> None:
     client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
     assert pull_traders("tok") == {"traders": [{"id": "9", "name": "九"}], "current": "9"}
-
-
-def test_push_traders_reports_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """权限不足时抛出可读错误。"""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(404, json={})
-        return httpx.Response(403, json={"message": "Resource not accessible"})
-
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
-    with pytest.raises(SyncError, match="403"):
-        push_traders({"traders": [{"id": "111", "name": "甲"}], "current": "111"}, "tok")

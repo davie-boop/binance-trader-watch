@@ -2,11 +2,9 @@
 
 设计要点：
 - 单个 JSON 文件（cloud_traders.json）是交易员列表的权威来源；
-- 本地 exe 增删改后调用 ``push_traders`` 覆盖它；
+- 本地 exe 增删改后调用 ``push_traders`` 触发 sync-traders workflow，
+  由 workflow 用内置 GITHUB_TOKEN 写入该文件（本地 PAT 只需 Actions: write）；
 - Cloudflare Worker 每轮触发前读取同一文件，从而跟随本地变更。
-
-GitHub Contents API 更新文件必须提供被替换文件的 blob SHA。为并发安全，
-写入前先 GET 取最新 sha；若期间他人改动导致 409，则重试一次。
 """
 
 from __future__ import annotations
@@ -20,8 +18,8 @@ import httpx
 
 DEFAULT_REPO = "davie-boop/binance-trader-watch"
 DEFAULT_REMOTE_PATH = "cloud_traders.json"
+DEFAULT_WORKFLOW = "sync-traders.yml"
 API_VERSION = "2022-11-28"
-MAX_RETRIES = 2
 
 
 class SyncError(RuntimeError):
@@ -101,71 +99,59 @@ def push_traders(
     token: str,
     *,
     repo: str = DEFAULT_REPO,
-    remote_path: str = DEFAULT_REMOTE_PATH,
     branch: str = "main",
     timeout: float = 20.0,
 ) -> str:
-    """把交易员列表写入 GitHub 仓库文件，返回提交后的 HTML URL。
+    """触发 sync-traders workflow，把交易员列表写入 GitHub 仓库文件。
+
+    用 workflow_dispatch 而非 Contents API：本地 PAT 只需 Actions: write，
+    文件写入由 workflow 内的 GITHUB_TOKEN 完成（天然具备 contents: write）。
 
     Args:
         data: 本地交易员数据（会被 ``normalize_traders`` 规整）。
-        token: 具备该仓库 Contents: write 权限的 GitHub token。
+        token: 具备该仓库 Actions: write 权限的 GitHub token。
         repo: owner/repo。
-        remote_path: 仓库内目标文件路径。
         branch: 目标分支。
         timeout: HTTP 超时秒数。
 
     Returns:
-        更新后文件的 GitHub 页面 URL。
+        成功提示（GitHub 返回 204，无响应体）。
 
     Raises:
-        SyncError: token 缺失、权限不足、网络失败或重试后仍冲突。
+        SyncError: token 缺失、权限不足或网络失败。
     """
     if not token:
         raise SyncError("未找到 GitHub token，请把 TW_GITHUB_TOKEN 写入 .cron.env")
 
     payload = normalize_traders(data)
-    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
-    url = f"https://api.github.com/repos/{repo}/contents/{remote_path}"
-    headers = build_headers(token)
+    trader_ids = ",".join(item["id"] for item in payload["traders"])
+    labels = {item["id"]: item["name"] for item in payload["traders"]}
+    url = (
+        f"https://api.github.com/repos/{repo}/actions/workflows/"
+        f"{DEFAULT_WORKFLOW}/dispatches"
+    )
+    body = {
+        "ref": branch,
+        "inputs": {
+            "trader_ids": trader_ids,
+            "trader_labels": json.dumps(labels, ensure_ascii=False),
+        },
+    }
 
     try:
         with httpx.Client(timeout=timeout) as client:
-            for attempt in range(MAX_RETRIES):
-                # 先读最新 sha：Contents API 更新文件必须带当前 blob sha，
-                # 否则会 422；同时用 ref 固定分支，避免误改其他分支。
-                get_resp = client.get(url, headers=headers, params={"ref": branch})
-                sha: str | None = None
-                if get_resp.status_code == 200:
-                    sha = get_resp.json().get("sha")
-                elif get_resp.status_code != 404:
-                    raise SyncError(
-                        f"读取云端配置失败：HTTP {get_resp.status_code} "
-                        f"{get_resp.text[:200]}"
-                    )
-
-                body: dict[str, Any] = {
-                    "message": "chore: sync trader list from local app",
-                    "content": encoded,
-                    "branch": branch,
-                }
-                if sha:
-                    body["sha"] = sha
-
-                put_resp = client.put(url, headers=headers, json=body)
-                if put_resp.status_code in (200, 201):
-                    return str(put_resp.json().get("content", {}).get("html_url") or url)
-                if put_resp.status_code == 409 and attempt < MAX_RETRIES - 1:
-                    continue  # 并发修改导致 sha 过期，重新读取后重试
-                raise SyncError(
-                    f"写入云端配置失败：HTTP {put_resp.status_code} "
-                    f"{put_resp.text[:200]}"
-                )
+            resp = client.post(url, headers=build_headers(token), json=body)
     except httpx.HTTPError as exc:
         raise SyncError(f"网络请求失败：{exc}") from exc
 
-    raise SyncError("写入云端配置失败：重试后仍冲突")
+    if resp.status_code == 204:
+        return "已提交云同步请求，约 10 秒后生效"
+    detail = resp.text.strip()
+    raise SyncError(
+        f"触发同步失败：HTTP {resp.status_code}"
+        + (f" {detail[:200]}" if detail else "")
+        + "（需 PAT 具备 Actions: Read and write 权限）"
+    )
 
 
 def pull_traders(

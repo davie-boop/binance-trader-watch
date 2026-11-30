@@ -1,0 +1,69 @@
+name: Sync Traders
+
+# 由本地 exe 通过 workflow_dispatch 触发，用内置 GITHUB_TOKEN 写入交易员列表。
+# 这样本地 PAT 只需 Actions: write（无需 Contents: write），降低 token 权限要求。
+on:
+  workflow_dispatch:
+    inputs:
+      trader_ids:
+        description: '逗号分隔的交易员 ID'
+        required: true
+        type: string
+      trader_labels:
+        description: '交易员别名映射 JSON'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-traders
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Write cloud_traders.json
+        env:
+          TRADER_IDS: ${{ inputs.trader_ids }}
+          TRADER_LABELS: ${{ inputs.trader_labels }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          ids = [part.strip() for part in os.environ["TRADER_IDS"].split(",") if part.strip()]
+          if not ids:
+              raise SystemExit("交易员 ID 列表为空，拒绝写入")
+
+          labels = json.loads(os.environ["TRADER_LABELS"])
+          data = {
+              "traders": [
+                  {"id": tid, "name": str(labels.get(tid) or tid)}
+                  for tid in ids
+              ],
+              "current": ids[0],
+          }
+          with open("cloud_traders.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print("已写入交易员:", len(ids))
+          PY
+
+      - name: Commit state file if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet -- cloud_traders.json; then
+            git add cloud_traders.json
+            git commit -m "chore: sync trader list from local app [skip ci]"
+            git push
+          else
+            echo "列表无变化，跳过提交"
+          fi
