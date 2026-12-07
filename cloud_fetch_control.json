@@ -1,4 +1,4 @@
 {
-  "enabled": false,
+  "enabled": true,
   "note": "false 时 Cloudflare Worker 跳过抓取，不触发 GitHub Actions，不消耗 Kopyon 额度"
 }
