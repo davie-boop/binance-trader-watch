@@ -19,6 +19,10 @@
 const TRADERS_URL =
   "https://raw.githubusercontent.com/davie-boop/binance-trader-watch/main/cloud_traders.json";
 
+// 云端抓取开关：enabled=false 时整轮跳过，不触发 Actions、不消耗 Kopyon 额度
+const CONTROL_URL =
+  "https://raw.githubusercontent.com/davie-boop/binance-trader-watch/main/cloud_fetch_control.json";
+
 // GitHub Actions 触发接口（成功时返回 204）
 const DISPATCH_URL =
   "https://api.github.com/repos/davie-boop/binance-trader-watch/actions/workflows/fetch.yml/dispatches";
@@ -71,12 +75,37 @@ async function fetchTraders() {
 }
 
 /**
+ * 读取云端抓取开关。读取失败时默认继续抓取（避免网络抖动导致永久停摆）。
+ *
+ * @returns {Promise<boolean>} true=允许抓取
+ */
+async function isFetchEnabled() {
+  try {
+    const resp = await fetch(`${CONTROL_URL}?t=${Date.now()}`, {
+      headers: { "User-Agent": "binance-trader-watch-cf-worker/1.0" },
+    });
+    if (!resp.ok) return true;
+    const data = await resp.json();
+    return data.enabled !== false;
+  } catch (err) {
+    console.error("读取抓取开关失败，按开启处理：", err);
+    return true;
+  }
+}
+
+/**
  * 触发一次云端抓取。
  *
  * @param {object} env Worker 环境变量（含 secret）
  * @returns {Promise<object>} 触发结果，便于日志与手动测试查看
  */
 async function dispatch(env) {
+  // 暂停检查放在最前面：连 token 校验都不做，完全无副作用
+  if (!(await isFetchEnabled())) {
+    console.log("云端抓取已暂停，本轮跳过");
+    return { ok: true, paused: true, status: 0, trader_count: 0, source: "paused" };
+  }
+
   const token = env.TW_GITHUB_TOKEN;
   if (!token) {
     return { ok: false, status: 0, error: "未设置 TW_GITHUB_TOKEN，请执行 wrangler secret put TW_GITHUB_TOKEN" };

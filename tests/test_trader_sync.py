@@ -83,3 +83,40 @@ def test_pull_traders_decodes_content(monkeypatch: pytest.MonkeyPatch) -> None:
     client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
     assert pull_traders("tok") == {"traders": [{"id": "9", "name": "九"}], "current": "9"}
+
+
+def test_set_cloud_fetch_enabled_dispatches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """暂停/恢复通过 toggle-fetch workflow 写入开关文件。"""
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(204)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+
+    from trader_sync import set_cloud_fetch_enabled
+
+    msg = set_cloud_fetch_enabled(False, "tok")
+    assert "暂停" in msg
+    assert "toggle-fetch.yml/dispatches" in str(captured["url"])
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["inputs"] == {"enabled": "false"}
+
+
+def test_get_cloud_fetch_enabled_decodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """读取开关状态，文件不存在返回 None。"""
+    from trader_sync import get_cloud_fetch_enabled
+
+    content = json.dumps({"enabled": False})
+    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"content": encoded})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+    assert get_cloud_fetch_enabled("tok") is False

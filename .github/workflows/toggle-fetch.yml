@@ -1,0 +1,60 @@
+name: Toggle Cloud Fetch
+
+# 由本地 exe 的「暂停 / 恢复云端抓取」按钮通过 workflow_dispatch 触发。
+# 用内置 GITHUB_TOKEN 写入开关文件，本地 PAT 只需 Actions: write。
+on:
+  workflow_dispatch:
+    inputs:
+      enabled:
+        description: 'true=恢复抓取，false=暂停抓取'
+        required: true
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: toggle-fetch
+  cancel-in-progress: false
+
+jobs:
+  toggle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Write cloud_fetch_control.json
+        env:
+          ENABLED: ${{ inputs.enabled }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          enabled = os.environ["ENABLED"].strip().lower() == "true"
+          data = {
+              "enabled": enabled,
+              "note": "false 时 Cloudflare Worker 跳过抓取，不触发 GitHub Actions，不消耗 Kopyon 额度",
+          }
+          with open("cloud_fetch_control.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print("云端抓取已设置为:", "开启" if enabled else "暂停")
+          PY
+
+      - name: Commit control file if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet -- cloud_fetch_control.json; then
+            git add cloud_fetch_control.json
+            git commit -m "chore: set cloud fetch enabled=${{ inputs.enabled }} [skip ci]"
+            git push
+          else
+            echo "状态无变化，跳过提交"
+          fi

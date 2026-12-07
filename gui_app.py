@@ -52,7 +52,13 @@ def load_env() -> Path | None:
 ENV_PATH = load_env()
 
 from cron_dispatch import dispatch_workflow, load_env_file
-from trader_sync import SyncError, load_local_token, push_traders
+from trader_sync import (
+    SyncError,
+    get_cloud_fetch_enabled,
+    load_local_token,
+    push_traders,
+    set_cloud_fetch_enabled,
+)
 from trader_watcher.config import Settings, SourceConfig
 from trader_watcher.live import fetch_latest
 from trader_watcher.models import to_local
@@ -674,6 +680,44 @@ class Api:
         self._emit(f"[云同步] 已从 GitHub 拉取 {len(data['traders'])} 位交易员到本地")
         return "已拉取并覆盖本地列表"
 
+    def cloud_fetch_status(self) -> str:
+        """返回云端抓取开关状态，供界面显示。"""
+        token = load_local_token(CRON_ENV_FILE)
+        if not token:
+            return "未知（未配置 GitHub token）"
+        try:
+            enabled = get_cloud_fetch_enabled(token)
+        except SyncError as exc:
+            return f"未知（读取失败：{exc}）"
+        if enabled is None:
+            return "未知（云端开关文件不存在）"
+        return "运行中" if enabled else "已暂停"
+
+    def _toggle_cloud_fetch(self, enabled: bool) -> str:
+        """异步暂停或恢复云端抓取，结果通过日志返回。"""
+        token = load_local_token(CRON_ENV_FILE)
+        if not token:
+            return "错误：未找到 GitHub token，请在 .cron.env 写 TW_GITHUB_TOKEN"
+
+        def worker() -> None:
+            try:
+                message = set_cloud_fetch_enabled(enabled, token)
+                self._emit(f"[云端开关] {message}")
+            except SyncError as exc:
+                self._emit(f"[云端开关] 操作失败：{exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+        action = "恢复" if enabled else "暂停"
+        return f"已提交「{action}云端抓取」请求，结果见日志"
+
+    def pause_cloud_fetch(self) -> str:
+        """暂停云端定时抓取（Worker 跳过，不消耗 Kopyon 额度）。"""
+        return self._toggle_cloud_fetch(False)
+
+    def resume_cloud_fetch(self) -> str:
+        """恢复云端定时抓取。"""
+        return self._toggle_cloud_fetch(True)
+
     def config_info(self) -> str:
         """返回界面顶部显示的配置摘要。"""
         settings = Settings()
@@ -910,6 +954,18 @@ HTML = r"""<!DOCTYPE html>
     <div class="setup-note" style="margin-top:8px">
       默认 15 分钟（与云端一致，最小 5 分钟），设置会记住。「抓取范围」可选全部已添加或仅当前选中；到点时会把你添加的交易员列表一次性传给云端抓取，新加入的交易员首次只记录历史、不推旧消息。token 从本程序目录的 .cron.env 读取；启动后立刻触发一次，之后按间隔重复。窗口关闭即停止，不会写入系统任务计划。
       请勿同时开多个窗口或同时启用 cron-job.org，避免重复触发。
+    </div>
+  </section>
+  <section id="cloudSwitchPanel">
+    <h2>云端抓取总开关（暂停时完全不消耗额度）</h2>
+    <div class="schedule-bar">
+      <span>当前状态：<b id="cloudFetchStatus">读取中…</b></span>
+      <button id="btnPauseCloud" onclick="pauseCloudFetch()">暂停云端抓取</button>
+      <button id="btnResumeCloud" class="secondary" onclick="resumeCloudFetch()">恢复云端抓取</button>
+      <button class="secondary" onclick="refreshCloudStatus()">刷新状态</button>
+    </div>
+    <div class="setup-note" style="margin-top:8px">
+      暂停后 Cloudflare 每 15 分钟的定时任务会直接跳过：不触发 GitHub Actions、不调用 Kopyon、不推微信。恢复后下一轮自动继续。状态存在 GitHub 仓库，与本地窗口开关无关。
     </div>
   </section>
   <section id="setupPanel" style="display:none">
@@ -1150,6 +1206,26 @@ HTML = r"""<!DOCTYPE html>
       document.getElementById('btnScheduleOnce').disabled = !s.token_ready;
     } catch (e) { /* pywebview 尚未就绪时忽略 */ }
   }
+  async function refreshCloudStatus() {
+    try {
+      const status = await window.pywebview.api.cloud_fetch_status();
+      const el = document.getElementById('cloudFetchStatus');
+      el.textContent = status;
+      el.style.color = status === '已暂停' ? '#b45309' : status === '运行中' ? '#0a7a3a' : '#6b7280';
+      document.getElementById('btnPauseCloud').disabled = status !== '运行中';
+      document.getElementById('btnResumeCloud').disabled = status !== '已暂停';
+    } catch (e) { /* pywebview 尚未就绪时忽略 */ }
+  }
+  async function pauseCloudFetch() {
+    const r = await window.pywebview.api.pause_cloud_fetch();
+    appendLine('[' + new Date().toLocaleTimeString('zh-CN') + '] ' + r);
+    setTimeout(refreshCloudStatus, 12000);
+  }
+  async function resumeCloudFetch() {
+    const r = await window.pywebview.api.resume_cloud_fetch();
+    appendLine('[' + new Date().toLocaleTimeString('zh-CN') + '] ' + r);
+    setTimeout(refreshCloudStatus, 12000);
+  }
   async function startSchedule() {
     const n = parseInt(document.getElementById('scheduleInterval').value, 10);
     const scope = document.getElementById('scheduleScope').value;
@@ -1221,6 +1297,7 @@ HTML = r"""<!DOCTYPE html>
       document.getElementById('scheduleScope').value = saved.scope || 'all';
     } catch (e) { /* 保留 HTML 默认值 */ }
     await refreshScheduleStatus();
+    await refreshCloudStatus();
     appendLine('欢迎使用交易记录监控。');
     try {
       const need = await window.pywebview.api.needs_setup();

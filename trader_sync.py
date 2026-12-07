@@ -196,3 +196,92 @@ def pull_traders(
         raise SyncError(f"云端配置内容解析失败：{exc}") from exc
 
     return normalize_traders(data)
+
+
+def set_cloud_fetch_enabled(
+    enabled: bool,
+    token: str,
+    *,
+    repo: str = DEFAULT_REPO,
+    branch: str = "main",
+    timeout: float = 20.0,
+) -> str:
+    """触发 toggle-fetch workflow，暂停或恢复云端定时抓取。
+
+    Args:
+        enabled: True 恢复抓取，False 暂停抓取。
+        token: 具备该仓库 Actions: write 权限的 GitHub token。
+        repo: owner/repo。
+        branch: 目标分支。
+        timeout: HTTP 超时秒数。
+
+    Returns:
+        成功提示。
+
+    Raises:
+        SyncError: token 缺失、权限不足或网络失败。
+    """
+    if not token:
+        raise SyncError("未找到 GitHub token，请把 TW_GITHUB_TOKEN 写入 .cron.env")
+
+    url = (
+        f"https://api.github.com/repos/{repo}/actions/workflows/"
+        f"toggle-fetch.yml/dispatches"
+    )
+    body = {"ref": branch, "inputs": {"enabled": "true" if enabled else "false"}}
+
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(url, headers=build_headers(token), json=body)
+    except httpx.HTTPError as exc:
+        raise SyncError(f"网络请求失败：{exc}") from exc
+
+    if resp.status_code == 204:
+        action = "恢复" if enabled else "暂停"
+        return f"已提交云端抓取「{action}」请求，约 10 秒后生效"
+    raise SyncError(
+        f"切换抓取状态失败：HTTP {resp.status_code} {resp.text[:200]}"
+        "（需 PAT 具备 Actions: Read and write 权限）"
+    )
+
+
+def get_cloud_fetch_enabled(
+    token: str,
+    *,
+    repo: str = DEFAULT_REPO,
+    branch: str = "main",
+    timeout: float = 20.0,
+) -> bool | None:
+    """从 GitHub 读取当前云端抓取开关状态。
+
+    Args:
+        token: GitHub token。
+        repo: owner/repo。
+        branch: 分支。
+        timeout: HTTP 超时秒数。
+
+    Returns:
+        True/False 表示开关状态；None 表示文件不存在或解析失败。
+
+    Raises:
+        SyncError: 网络失败或权限错误。
+    """
+    url = (
+        f"https://api.github.com/repos/{repo}/contents/"
+        f"cloud_fetch_control.json"
+    )
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.get(url, headers=build_headers(token), params={"ref": branch})
+    except httpx.HTTPError as exc:
+        raise SyncError(f"网络请求失败：{exc}") from exc
+
+    if resp.status_code == 404:
+        return None
+    if resp.status_code != 200:
+        raise SyncError(f"读取开关状态失败：HTTP {resp.status_code} {resp.text[:200]}")
+    try:
+        raw = base64.b64decode(resp.json()["content"]).decode("utf-8")
+        return bool(json.loads(raw).get("enabled", True))
+    except (KeyError, ValueError):
+        return None
